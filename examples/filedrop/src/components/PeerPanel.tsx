@@ -1,15 +1,16 @@
-import { Box, Button, Stack, Typography } from '@mui/material'
+import { Box, Button, LinearProgress, Stack, Typography } from '@mui/material'
 import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded'
-import type { FileMeta } from '../lib/types'
+import type { FileMeta, TransferProgress } from '../lib/types'
 import { fmtSize } from '../lib/utils'
 
 type Props = {
   files: FileMeta[]
   disabled?: boolean
+  progress?: TransferProgress | null
   onDownload: (file: FileMeta) => void
 }
 
-export function PeerPanel({ files, disabled, onDownload }: Props) {
+export function PeerPanel({ files, disabled, progress, onDownload }: Props) {
   return (
     <Box
       sx={{
@@ -58,8 +59,17 @@ export function PeerPanel({ files, disabled, onDownload }: Props) {
                   {f.name}
                 </Typography>
                 <Typography variant="caption" color="secondary.light">
-                  {fmtSize(f.size)}
+                  {progress?.id === f.id
+                    ? `${progress.pct}% · ${fmtSize(progress.transferred)} / ${fmtSize(f.size)}`
+                    : fmtSize(f.size)}
                 </Typography>
+                {progress?.id === f.id ? (
+                  <LinearProgress
+                    variant="determinate"
+                    value={progress.pct}
+                    sx={{ mt: 0.75, height: 6, borderRadius: 99 }}
+                  />
+                ) : null}
               </Box>
               <Button
                 size="small"

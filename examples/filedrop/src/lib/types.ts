@@ -18,6 +18,17 @@ export type AppStatus = {
   kind: StatusKind
 }
 
+/** 单文件传输进度（发送或接收） */
+export type TransferProgress = {
+  id: string
+  name: string
+  direction: 'send' | 'recv'
+  transferred: number
+  total: number
+  /** 0–100 */
+  pct: number
+}
+
 /** 实际选用的 ICE 路径（本端候选类型） */
 export type IcePathKind = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown'
 

@@ -12,7 +12,14 @@ import {
 import RefreshIcon from '@mui/icons-material/Refresh'
 import { StatusBanner } from './components/StatusBanner'
 import { FiledropSession } from './lib/session'
-import type { AppStatus, FileMeta, IcePathInfo, LocalFile, Role } from './lib/types'
+import type {
+  AppStatus,
+  FileMeta,
+  IcePathInfo,
+  LocalFile,
+  Role,
+  TransferProgress,
+} from './lib/types'
 import { ConnectStep } from './steps/ConnectStep'
 import { TransferStep } from './steps/TransferStep'
 
@@ -30,12 +37,13 @@ export default function App() {
   const [peer, setPeer] = useState<FileMeta[]>([])
   const [icePath, setIcePath] = useState<IcePathInfo | null>(null)
   const [status, setStatus] = useState<AppStatus>(INITIAL_STATUS)
+  const [progress, setProgress] = useState<TransferProgress | null>(null)
   const [resetKey, setResetKey] = useState(0)
 
   const session = useMemo(() => {
     const s = new FiledropSession({
       onStatus: (text, kind = 'info') => setStatus({ text, kind }),
-      onProgress: (text) => setStatus({ text, kind: 'warn' }),
+      onProgress: setProgress,
       onChannelOpen: () => {
         setBusy(false)
         setStep(1)
@@ -78,6 +86,7 @@ export default function App() {
     setMine([])
     setPeer([])
     setIcePath(null)
+    setProgress(null)
     setStatus(INITIAL_STATUS)
     setResetKey((k) => k + 1)
   }
@@ -149,9 +158,10 @@ export default function App() {
           mine={mine}
           peer={peer}
           icePath={icePath}
+          progress={progress}
           onAdd={(files) => setMine(session.addFiles(files))}
           onRemove={(id) => setMine(session.removeFile(id))}
-          onDownload={(f) => session.requestDownload(f)}
+          onDownload={(f) => void session.requestDownload(f)}
           onLeave={leave}
         />
       )}

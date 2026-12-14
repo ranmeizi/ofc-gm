@@ -1,12 +1,19 @@
 import { Box, Button, Chip, Stack, Typography } from '@mui/material'
 import { MinePanel } from '../components/MinePanel'
 import { PeerPanel } from '../components/PeerPanel'
-import type { FileMeta, IcePathInfo, LocalFile } from '../lib/types'
+import { TransferProgress } from '../components/TransferProgress'
+import type {
+  FileMeta,
+  IcePathInfo,
+  LocalFile,
+  TransferProgress as TransferProgressInfo,
+} from '../lib/types'
 
 type Props = {
   mine: LocalFile[]
   peer: FileMeta[]
   icePath: IcePathInfo | null
+  progress: TransferProgressInfo | null
   onAdd: (files: FileList) => void
   onRemove: (id: string) => void
   onDownload: (file: FileMeta) => void
@@ -24,11 +31,13 @@ export function TransferStep({
   mine,
   peer,
   icePath,
+  progress,
   onAdd,
   onRemove,
   onDownload,
   onLeave,
 }: Props) {
+  const busy = Boolean(progress && progress.pct < 100)
   return (
     <Box>
       <Stack
@@ -59,6 +68,8 @@ export function TransferStep({
         </Button>
       </Stack>
 
+      {progress ? <TransferProgress progress={progress} /> : null}
+
       <Box
         sx={{
           display: 'grid',
@@ -67,8 +78,19 @@ export function TransferStep({
           alignItems: 'stretch',
         }}
       >
-        <MinePanel files={mine} onAdd={onAdd} onRemove={onRemove} />
-        <PeerPanel files={peer} onDownload={onDownload} />
+        <MinePanel
+          files={mine}
+          disabled={busy}
+          progress={progress?.direction === 'send' ? progress : null}
+          onAdd={onAdd}
+          onRemove={onRemove}
+        />
+        <PeerPanel
+          files={peer}
+          disabled={busy}
+          progress={progress?.direction === 'recv' ? progress : null}
+          onDownload={onDownload}
+        />
       </Box>
     </Box>
   )

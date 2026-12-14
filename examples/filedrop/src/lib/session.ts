@@ -1,6 +1,13 @@
 import { resolveIceServers } from './ice'
-import type { FileMeta, IcePathInfo, IcePathKind, LocalFile, Role } from './types'
-import { uid } from './utils'
+import type {
+  FileMeta,
+  IcePathInfo,
+  IcePathKind,
+  LocalFile,
+  Role,
+  TransferProgress,
+} from './types'
+import { fmtSize, uid } from './utils'
 
 type ServerMessage =
   | { type: 'welcome'; peerId: string }
@@ -29,8 +36,15 @@ export type SessionHandlers = {
   onChannelOpen: () => void
   onChannelClose: () => void
   onPeerList: (files: FileMeta[]) => void
-  onProgress?: (text: string) => void
+  onProgress?: (progress: TransferProgress | null) => void
   onIcePath?: (info: IcePathInfo) => void
+}
+
+type IncomingSlot = {
+  meta: FileMeta
+  received: number
+  parts: BlobPart[]
+  writable: FileSystemWritableFileStream | null
 }
 
 function labelForIce(kind: IcePathKind): string {
@@ -48,7 +62,52 @@ function labelForIce(kind: IcePathKind): string {
   }
 }
 
+/** 单条 SCTP 消息大小；整文件按片 slice，不进内存 */
 const CHUNK = 64 * 1024
+/** 发送缓冲超过此值就等 drained，避免撑爆 DataChannel */
+const MAX_BUFFERED = 2 * 1024 * 1024
+const LOW_THRESHOLD = 512 * 1024
+/** 超过此大小走 File System Access 直写磁盘 */
+const LARGE_FILE = 256 * 1024 * 1024
+
+function progressOf(
+  id: string,
+  name: string,
+  direction: TransferProgress['direction'],
+  transferred: number,
+  total: number,
+): TransferProgress {
+  const safeTotal = Math.max(0, total)
+  const pct =
+    safeTotal <= 0 ? 100 : Math.min(100, Math.floor((transferred / safeTotal) * 100))
+  return { id, name, direction, transferred, total: safeTotal, pct }
+}
+
+type SavePick =
+  | { ok: true; writable: FileSystemWritableFileStream }
+  | { ok: false; reason: 'cancelled' | 'unsupported' }
+
+async function pickWritable(name: string): Promise<SavePick> {
+  const showSaveFilePicker = (
+    window as Window & {
+      showSaveFilePicker?: (opts: {
+        suggestedName?: string
+      }) => Promise<FileSystemFileHandle>
+    }
+  ).showSaveFilePicker
+  if (typeof showSaveFilePicker !== 'function') {
+    return { ok: false, reason: 'unsupported' }
+  }
+  try {
+    const handle = await showSaveFilePicker({ suggestedName: name })
+    return { ok: true, writable: await handle.createWritable() }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { ok: false, reason: 'cancelled' }
+    }
+    return { ok: false, reason: 'unsupported' }
+  }
+}
 
 export class FiledropSession {
   private ws: WebSocket | null = null
@@ -61,10 +120,14 @@ export class FiledropSession {
   private remoteDescSet = false
   private pendingCandidates: RTCIceCandidateInit[] = []
   private mine = new Map<string, LocalFile>()
-  private incoming = new Map<
-    string,
-    { meta: FileMeta; chunks: string[]; received: number; total: number }
-  >()
+  private incoming = new Map<string, IncomingSlot>()
+  /** 当前二进制块归属的接收文件（有序通道，单路流） */
+  private activeRecvId: string | null = null
+  private sending = false
+  private progressGen = 0
+  private lastProgressAt = 0
+  /** 串行处理收到的消息，避免 write 交错 */
+  private recvQueue: Promise<void> = Promise.resolve()
   private handlers: SessionHandlers
 
   constructor(handlers: SessionHandlers) {
@@ -99,7 +162,6 @@ export class FiledropSession {
     })
 
     this.pc.onicecandidate = (ev) => {
-      // trickle：边收集边通过信令转发
       this.wsSend({
         type: 'signal',
         sdp: {
@@ -112,9 +174,6 @@ export class FiledropSession {
     this.pc.oniceconnectionstatechange = () => {
       const s = this.pc?.iceConnectionState
       if (s === 'checking') this.handlers.onStatus('打洞中…', 'warn')
-      if (s === 'connected' || s === 'completed') {
-        // DataChannel onopen 会再提示
-      }
       if (s === 'failed') {
         this.handlers.onStatus('打洞失败，换个网络或稍后重试', 'err')
       }
@@ -130,7 +189,7 @@ export class FiledropSession {
     }
 
     if (role === 'offer') {
-      this.bindChannel(this.pc.createDataChannel('filedrop'))
+      this.bindChannel(this.pc.createDataChannel('filedrop', { ordered: true }))
     }
     this.pc.ondatachannel = (ev) => this.bindChannel(ev.channel)
 
@@ -186,7 +245,6 @@ export class FiledropSession {
     return this.getMine()
   }
 
-  /** 读当前选用的 ICE 候选：host / srflx(STUN) / relay(TURN) */
   async detectIcePath(): Promise<IcePathInfo | null> {
     if (!this.pc) return null
     const stats = await this.pc.getStats()
@@ -236,7 +294,6 @@ export class FiledropSession {
 
     const localType = local?.candidateType ?? 'unknown'
     const remoteType = remote?.candidateType ?? 'unknown'
-    // 任一侧是 relay 即走了 TURN
     const kind: IcePathKind =
       localType === 'relay' || remoteType === 'relay'
         ? 'relay'
@@ -258,22 +315,44 @@ export class FiledropSession {
     }
   }
 
-  requestDownload(meta: FileMeta) {
+  async requestDownload(meta: FileMeta) {
     if (!this.isChannelOpen()) {
       this.handlers.onStatus('还没连上', 'err')
       return
     }
+    if (this.incoming.size > 0 || this.activeRecvId || this.sending) {
+      this.handlers.onStatus('已有传输在进行', 'warn')
+      return
+    }
+
+    let writable: FileSystemWritableFileStream | null = null
+    if (meta.size >= LARGE_FILE) {
+      const picked = await pickWritable(meta.name)
+      if (!picked.ok) {
+        this.handlers.onStatus(
+          picked.reason === 'cancelled'
+            ? '已取消'
+            : '当前浏览器不能直接写大文件，请用 Chrome 或 Edge',
+          picked.reason === 'cancelled' ? 'warn' : 'err',
+        )
+        return
+      }
+      writable = picked.writable
+    }
+
     this.incoming.set(meta.id, {
       meta,
-      chunks: [],
       received: 0,
-      total: 0,
+      parts: [],
+      writable,
     })
-    this.handlers.onStatus('下载中…', 'warn')
-    this.dcSend({ type: 'get', id: meta.id })
+    this.handlers.onStatus(`准备下载 ${meta.name}…`, 'warn')
+    this.emitProgress(progressOf(meta.id, meta.name, 'recv', 0, meta.size), true)
+    this.dcSendJson({ type: 'get', id: meta.id })
   }
 
   close(resetRoom = true) {
+    void this.abortIncoming()
     try {
       this.channel?.close()
     } catch {
@@ -298,6 +377,11 @@ export class FiledropSession {
     this.role = null
     this.remoteDescSet = false
     this.pendingCandidates = []
+    this.sending = false
+    this.activeRecvId = null
+    this.recvQueue = Promise.resolve()
+    this.progressGen += 1
+    this.handlers.onProgress?.(null)
     if (resetRoom) this.roomId = ''
     this.handlers.onPeerList([])
   }
@@ -308,7 +392,7 @@ export class FiledropSession {
     }
   }
 
-  private dcSend(msg: unknown) {
+  private dcSendJson(msg: unknown) {
     if (this.channel?.readyState === 'open') {
       this.channel.send(JSON.stringify(msg))
     }
@@ -321,11 +405,13 @@ export class FiledropSession {
       size,
       mime,
     }))
-    this.dcSend({ type: 'list', files })
+    this.dcSendJson({ type: 'list', files })
   }
 
   private bindChannel(channel: RTCDataChannel) {
     this.channel = channel
+    channel.binaryType = 'arraybuffer'
+    channel.bufferedAmountLowThreshold = LOW_THRESHOLD
     channel.onopen = () => {
       this.handlers.onStatus('可以传文件了', 'ok')
       this.handlers.onChannelOpen()
@@ -333,7 +419,6 @@ export class FiledropSession {
       void this.detectIcePath().then((info) => {
         if (info) this.handlers.onIcePath?.(info)
       })
-      // ICE 有时稍后才稳定，再探一次
       setTimeout(() => {
         void this.detectIcePath().then((info) => {
           if (info) this.handlers.onIcePath?.(info)
@@ -341,11 +426,53 @@ export class FiledropSession {
       }, 1200)
     }
     channel.onclose = () => {
+      void this.abortIncoming()
+      this.sending = false
       this.handlers.onStatus('断开了', 'warn')
       this.handlers.onChannelClose()
       this.handlers.onPeerList([])
+      this.handlers.onProgress?.(null)
     }
-    channel.onmessage = (ev) => this.onChannelMessage(String(ev.data))
+    channel.onerror = () => {
+      this.handlers.onStatus('通道出错', 'err')
+    }
+    channel.onmessage = (ev) => {
+      const data = ev.data
+      this.recvQueue = this.recvQueue
+        .then(() => this.onChannelMessage(data))
+        .catch(() => {
+          this.handlers.onStatus('接收失败', 'err')
+        })
+    }
+  }
+
+  private waitBufferedLow(): Promise<void> {
+    const ch = this.channel
+    if (!ch || ch.readyState !== 'open') return Promise.resolve()
+    if (ch.bufferedAmount <= LOW_THRESHOLD) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        ch.removeEventListener('bufferedamountlow', done)
+        ch.removeEventListener('close', done)
+        resolve()
+      }
+      ch.addEventListener('bufferedamountlow', done)
+      ch.addEventListener('close', done)
+    })
+  }
+
+  private emitProgress(progress: TransferProgress, force = false) {
+    const now = performance.now()
+    if (!force && progress.pct < 100 && now - this.lastProgressAt < 200) return
+    this.lastProgressAt = now
+    this.progressGen += 1
+    const gen = this.progressGen
+    this.handlers.onProgress?.(progress)
+    if (progress.pct >= 100) {
+      setTimeout(() => {
+        if (this.progressGen === gen) this.handlers.onProgress?.(null)
+      }, 1600)
+    }
   }
 
   private async flushCandidates() {
@@ -361,7 +488,7 @@ export class FiledropSession {
   }
 
   private async addRemoteCandidate(init: RTCIceCandidateInit | null) {
-    if (!init) return // end-of-candidates
+    if (!init) return
     if (!this.pc || !this.remoteDescSet) {
       this.pendingCandidates.push(init)
       return
@@ -379,7 +506,6 @@ export class FiledropSession {
     try {
       const offer = await this.pc.createOffer()
       await this.pc.setLocalDescription(offer)
-      // trickle：立刻发 offer，不等 ICE 收齐
       this.wsSend({
         type: 'signal',
         sdp: {
@@ -464,16 +590,31 @@ export class FiledropSession {
     if (msg.type === 'peer-left') {
       this.handlers.onStatus('对方走了', 'warn')
       this.handlers.onPeerList([])
+      this.progressGen += 1
+      this.handlers.onProgress?.(null)
     }
   }
 
-  private onChannelMessage(raw: string) {
+  private async onChannelMessage(data: unknown) {
+    if (data instanceof ArrayBuffer) {
+      await this.onBinaryChunk(data)
+      return
+    }
+    if (ArrayBuffer.isView(data)) {
+      const view = data as ArrayBufferView
+      const copy = new Uint8Array(view.byteLength)
+      copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+      await this.onBinaryChunk(copy.buffer)
+      return
+    }
+
     let msg: Record<string, unknown>
     try {
-      msg = JSON.parse(raw) as Record<string, unknown>
+      msg = JSON.parse(String(data)) as Record<string, unknown>
     } catch {
       return
     }
+
     if (msg.type === 'list' && Array.isArray(msg.files)) {
       this.handlers.onPeerList(msg.files as FileMeta[])
       return
@@ -483,85 +624,165 @@ export class FiledropSession {
       return
     }
     if (msg.type === 'file-start') {
-      const id = String(msg.id)
-      this.incoming.set(id, {
-        meta: {
-          id,
-          name: String(msg.name),
-          size: Number(msg.size),
-          mime: String(msg.mime || 'application/octet-stream'),
-        },
-        chunks: [],
-        received: 0,
-        total: Number(msg.total || 1),
-      })
-      this.handlers.onStatus('下载中…', 'warn')
+      await this.beginIncoming(msg)
       return
     }
-    if (msg.type === 'file-chunk') {
-      const id = String(msg.id)
-      const slot = this.incoming.get(id)
-      if (!slot) return
-      const index = Number(msg.index)
-      slot.chunks[index] = String(msg.data)
-      slot.received += 1
-      const total = Number(msg.total || slot.total)
-      if (slot.received >= total) {
-        this.finishIncoming(id)
-      } else {
-        const pct = Math.floor((slot.received / total) * 100)
-        this.handlers.onProgress?.(`下载中 ${pct}%`)
-      }
+    if (msg.type === 'file-end' && typeof msg.id === 'string') {
+      await this.finishIncoming(msg.id)
+      return
+    }
+    if (msg.type === 'error') {
+      const id = typeof msg.id === 'string' ? msg.id : this.activeRecvId
+      if (id) await this.dropIncoming(id)
+      this.progressGen += 1
+      this.handlers.onProgress?.(null)
+      this.handlers.onStatus(String(msg.message || '传输失败'), 'err')
     }
   }
 
-  private finishIncoming(id: string) {
+  private async beginIncoming(msg: Record<string, unknown>) {
+    const id = String(msg.id)
+    const name = String(msg.name || 'download')
+    const size = Number(msg.size) || 0
+    const mime = String(msg.mime || 'application/octet-stream')
+    const meta: FileMeta = { id, name, size, mime }
+
+    let slot = this.incoming.get(id)
+    if (!slot) {
+      slot = { meta, received: 0, parts: [], writable: null }
+      this.incoming.set(id, slot)
+    } else {
+      slot.meta = meta
+    }
+
+    this.activeRecvId = id
+    this.handlers.onStatus(`下载中 ${name}`, 'warn')
+    this.emitProgress(progressOf(id, name, 'recv', slot.received, size), true)
+  }
+
+  private async onBinaryChunk(buf: ArrayBuffer) {
+    const id = this.activeRecvId
+    if (!id) return
     const slot = this.incoming.get(id)
     if (!slot) return
-    let bin = ''
-    for (const part of slot.chunks) bin += atob(part)
-    const bytes = new Uint8Array(bin.length)
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-    const blob = new Blob([bytes], { type: slot.meta.mime })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = slot.meta.name
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(url), 2000)
+
+    if (slot.writable) {
+      await slot.writable.write(buf)
+    } else {
+      slot.parts.push(buf)
+    }
+    slot.received += buf.byteLength
+    this.emitProgress(
+      progressOf(id, slot.meta.name, 'recv', slot.received, slot.meta.size),
+    )
+  }
+
+  private async finishIncoming(id: string) {
+    const slot = this.incoming.get(id)
+    if (!slot) return
+    if (this.activeRecvId === id) this.activeRecvId = null
+
+    try {
+      if (slot.writable) {
+        await slot.writable.close()
+        slot.writable = null
+      } else {
+        const blob = new Blob(slot.parts, { type: slot.meta.mime })
+        slot.parts = []
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = slot.meta.name
+        a.click()
+        setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      }
+      this.emitProgress(
+        progressOf(id, slot.meta.name, 'recv', slot.meta.size, slot.meta.size),
+        true,
+      )
+      this.handlers.onStatus(
+        `下载完成 · ${slot.meta.name}（${fmtSize(slot.meta.size)}）`,
+        'ok',
+      )
+    } catch {
+      this.handlers.onStatus('保存失败', 'err')
+    } finally {
+      this.incoming.delete(id)
+    }
+  }
+
+  private async dropIncoming(id: string) {
+    const slot = this.incoming.get(id)
+    if (!slot) return
+    if (slot.writable) {
+      try {
+        await slot.writable.abort()
+      } catch {
+        //
+      }
+    }
     this.incoming.delete(id)
-    this.handlers.onStatus('下载完成', 'ok')
+    if (this.activeRecvId === id) this.activeRecvId = null
+  }
+
+  private async abortIncoming() {
+    for (const id of [...this.incoming.keys()]) {
+      await this.dropIncoming(id)
+    }
   }
 
   private async fulfillGet(id: string) {
     const f = this.mine.get(id)
     if (!f) {
-      this.dcSend({ type: 'error', message: 'file not found', id })
+      this.dcSendJson({ type: 'error', message: 'file not found', id })
       return
     }
-    const buf = new Uint8Array(await f.blob.arrayBuffer())
-    const total = Math.max(1, Math.ceil(buf.length / CHUNK))
-    this.dcSend({
-      type: 'file-start',
-      id: f.id,
-      name: f.name,
-      size: f.size,
-      mime: f.mime,
-      total,
-    })
-    for (let i = 0; i < total; i++) {
-      const slice = buf.subarray(i * CHUNK, Math.min(buf.length, (i + 1) * CHUNK))
-      let s = ''
-      for (let k = 0; k < slice.length; k++) s += String.fromCharCode(slice[k]!)
-      this.dcSend({
-        type: 'file-chunk',
-        id: f.id,
-        index: i,
-        total,
-        data: btoa(s),
-      })
-      await new Promise((r) => setTimeout(r, 0))
+    if (this.sending) {
+      this.dcSendJson({ type: 'error', message: 'busy', id })
+      return
     }
-    this.handlers.onStatus('发送完成', 'ok')
+    if (!this.channel || this.channel.readyState !== 'open') return
+
+    this.sending = true
+    const ch = this.channel
+    const total = f.size
+    let offset = 0
+
+    try {
+      this.dcSendJson({
+        type: 'file-start',
+        id: f.id,
+        name: f.name,
+        size: f.size,
+        mime: f.mime,
+      })
+      this.handlers.onStatus(`发送中 ${f.name}`, 'warn')
+      this.emitProgress(progressOf(f.id, f.name, 'send', 0, total), true)
+
+      while (offset < total) {
+        if (ch.readyState !== 'open') throw new Error('channel closed')
+        while (ch.bufferedAmount > MAX_BUFFERED) {
+          await this.waitBufferedLow()
+          if (ch.readyState !== 'open') throw new Error('channel closed')
+        }
+
+        const end = Math.min(offset + CHUNK, total)
+        const buf = await f.blob.slice(offset, end).arrayBuffer()
+        ch.send(buf)
+        offset = end
+        this.emitProgress(progressOf(f.id, f.name, 'send', offset, total))
+      }
+
+      this.dcSendJson({ type: 'file-end', id: f.id })
+      this.emitProgress(progressOf(f.id, f.name, 'send', total, total), true)
+      this.handlers.onStatus(`发送完成 · ${f.name}（${fmtSize(f.size)}）`, 'ok')
+    } catch {
+      this.dcSendJson({ type: 'error', message: 'send failed', id: f.id })
+      this.progressGen += 1
+      this.handlers.onProgress?.(null)
+      this.handlers.onStatus('发送失败', 'err')
+    } finally {
+      this.sending = false
+    }
   }
 }

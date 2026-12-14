@@ -1,19 +1,20 @@
 import { useRef, useState } from 'react'
-import { Box, Button, IconButton, Stack, Typography } from '@mui/material'
+import { Box, Button, IconButton, LinearProgress, Stack, Typography } from '@mui/material'
 import CloudUploadOutlinedIcon from '@mui/icons-material/CloudUploadOutlined'
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline'
 import InsertDriveFileOutlinedIcon from '@mui/icons-material/InsertDriveFileOutlined'
-import type { LocalFile } from '../lib/types'
+import type { LocalFile, TransferProgress } from '../lib/types'
 import { fmtSize } from '../lib/utils'
 
 type Props = {
   files: LocalFile[]
   disabled?: boolean
+  progress?: TransferProgress | null
   onAdd: (files: FileList) => void
   onRemove: (id: string) => void
 }
 
-export function MinePanel({ files, disabled, onAdd, onRemove }: Props) {
+export function MinePanel({ files, disabled, progress, onAdd, onRemove }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [over, setOver] = useState(false)
 
@@ -122,10 +123,19 @@ export function MinePanel({ files, disabled, onAdd, onRemove }: Props) {
                   {f.name}
                 </Typography>
                 <Typography variant="caption" color="text.secondary">
-                  {fmtSize(f.size)}
+                  {progress?.id === f.id
+                    ? `${progress.pct}% · ${fmtSize(progress.transferred)} / ${fmtSize(f.size)}`
+                    : fmtSize(f.size)}
                 </Typography>
+                {progress?.id === f.id ? (
+                  <LinearProgress
+                    variant="determinate"
+                    value={progress.pct}
+                    sx={{ mt: 0.75, height: 6, borderRadius: 99 }}
+                  />
+                ) : null}
               </Box>
-              <IconButton size="small" onClick={() => onRemove(f.id)}>
+              <IconButton size="small" disabled={disabled} onClick={() => onRemove(f.id)}>
                 <DeleteOutlineIcon fontSize="small" />
               </IconButton>
             </Box>

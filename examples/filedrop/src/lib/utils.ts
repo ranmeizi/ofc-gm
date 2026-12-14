@@ -10,9 +10,11 @@ export function uid(): string {
 }
 
 export function fmtSize(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '0 B'
   if (n < 1024) return `${n} B`
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
 export const STORAGE_WS = 'ofc-filedrop-ws'
