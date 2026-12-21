@@ -1,5 +1,6 @@
 import { Box, Button, Chip, Stack, Typography } from '@mui/material'
 import SpeedIcon from '@mui/icons-material/Speed'
+import NetworkIcon from '@mui/icons-material/Public'
 import { MinePanel } from '../components/MinePanel'
 import { PeerPanel } from '../components/PeerPanel'
 import { TransferProgress } from '../components/TransferProgress'
@@ -62,21 +63,41 @@ export function TransferStep({
               size="small"
               color={iceColor(icePath.kind)}
               label={icePath.label}
-              title={`本端 ${icePath.localType} · 对端 ${icePath.remoteType}`}
+              title={icePath.detail}
             />
           ) : (
             <Chip size="small" variant="outlined" label="检测路径中…" />
           )}
+          {icePath && icePath.localAddress !== '-' ? (
+            <Chip
+              size="small"
+              variant="outlined"
+              icon={<NetworkIcon />}
+              label={`${icePath.localAddress}${icePath.localPort ? `:${icePath.localPort}` : ''}`}
+              title={icePath.mdns
+                ? `本端网卡地址被浏览器 mDNS 隐藏（${icePath.localAddress}）。真实 IP 看不到，属正常隐私行为。`
+                : `本端实际使用的网卡地址 · ${icePath.protocol.toUpperCase()}\n${icePath.detail}`}
+              sx={{ fontFamily: '"IBM Plex Mono", monospace' }}
+            />
+          ) : null}
           {speed && speed.state !== 'idle' ? (
             <Chip
               size="small"
               variant="outlined"
-              color={speed.state === 'done' ? 'success' : 'warning'}
+              color={
+                speed.state === 'done'
+                  ? 'success'
+                  : speed.state === 'failed'
+                    ? 'error'
+                    : 'warning'
+              }
               icon={<SpeedIcon />}
               label={
                 speed.state === 'testing'
                   ? '测速中…'
-                  : `↑ ${fmtMbps(speed.sendMbps)} / ↓ ${fmtMbps(speed.recvMbps)} Mbps`
+                  : speed.state === 'failed'
+                    ? '测速未完成'
+                    : `↑ ${fmtMbps(speed.sendMbps)} / ↓ ${fmtMbps(speed.recvMbps)} Mbps`
               }
               title={`P2P 实测 · 上行 ${fmtMbps(speed.sendMbps)} Mbps · 下行 ${fmtMbps(speed.recvMbps)} Mbps · 样本 ${fmtSize(speed.bytes)}`}
             />

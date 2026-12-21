@@ -59,7 +59,7 @@ type SpeedSend = {
 
 /** 测速接收端：按收到的字节数与耗时算实际吞吐 */
 type SpeedRecv = {
-  id: string
+  peerId: string
   received: number
   startedAt: number
 }
@@ -77,6 +77,16 @@ function labelForIce(kind: IcePathKind): string {
     default:
       return '未知路径'
   }
+}
+
+/** 候选组合的可读说明，帮助判断「同网却走 STUN」的原因 */
+function iceDetail(local: string, remote: string): string {
+  const combo = `本端 ${local} ↔ 对端 ${remote}`
+  if (local === 'host' && remote === 'host') return `局域网直连 · ${combo}`
+  if (local === 'relay' || remote === 'relay') return `中继转发 · ${combo}`
+  if (local === 'srflx' && remote === 'srflx') return `双向 STUN 映射 · ${combo}`
+  if (local === 'host' || remote === 'host') return `单端 NAT 映射 · ${combo}`
+  return `NAT 打洞 · ${combo}`
 }
 
 /** 单条 SCTP 消息大小；整文件按片 slice，不进内存 */
@@ -162,6 +172,9 @@ export class FiledropSession {
   private speed: SpeedInfo = { ...IDLE_SPEED }
   /** 测速代次，重置/重连后丢弃在途回调 */
   private speedGen = 0
+  private speedTimer: ReturnType<typeof setTimeout> | null = null
+  private speedSendDone = false
+  private speedRecvDone = false
   private handlers: SessionHandlers
 
   constructor(handlers: SessionHandlers) {
@@ -284,13 +297,26 @@ export class FiledropSession {
     const stats = await this.pc.getStats()
     let pair: RTCStats | undefined
 
+    // 优先取 nominated + succeeded 的候选对，避免误选到旧的 succeeded 记录
     stats.forEach((r) => {
-      if (r.type === 'transport') {
-        const id = (r as RTCStats & { selectedCandidatePairId?: string })
-          .selectedCandidatePairId
-        if (id) pair = stats.get(id)
+      const p = r as RTCStats & { nominated?: boolean; state?: string }
+      if (
+        r.type === 'candidate-pair' &&
+        p.nominated === true &&
+        p.state === 'succeeded'
+      ) {
+        pair = r
       }
     })
+    if (!pair) {
+      stats.forEach((r) => {
+        if (r.type === 'transport') {
+          const id = (r as RTCStats & { selectedCandidatePairId?: string })
+            .selectedCandidatePairId
+          if (id) pair = stats.get(id)
+        }
+      })
+    }
     if (!pair) {
       stats.forEach((r) => {
         const p = r as RTCStats & { selected?: boolean; state?: string }
@@ -298,7 +324,7 @@ export class FiledropSession {
           r.type === 'candidate-pair' &&
           (p.selected === true || p.state === 'succeeded')
         ) {
-          pair = r
+          if (!pair) pair = r
         }
       })
     }
@@ -308,26 +334,43 @@ export class FiledropSession {
         label: labelForIce('unknown'),
         localType: '-',
         remoteType: '-',
+        detail: '尚无可用候选对',
+        localAddress: '-',
+        localPort: null,
+        remoteAddress: '-',
+        remotePort: null,
+        protocol: '-',
+        mdns: false,
       }
     }
 
+    type CandidateStats = RTCStats & {
+      candidateType?: string
+      address?: string
+      port?: number
+      protocol?: string
+      candidate?: string
+    }
     const p = pair as RTCStats & {
       localCandidateId?: string
       remoteCandidateId?: string
     }
     const local = p.localCandidateId
-      ? (stats.get(p.localCandidateId) as
-          | (RTCStats & { candidateType?: string })
-          | undefined)
+      ? (stats.get(p.localCandidateId) as CandidateStats | undefined)
       : undefined
     const remote = p.remoteCandidateId
-      ? (stats.get(p.remoteCandidateId) as
-          | (RTCStats & { candidateType?: string })
-          | undefined)
+      ? (stats.get(p.remoteCandidateId) as CandidateStats | undefined)
       : undefined
 
     const localType = local?.candidateType ?? 'unknown'
     const remoteType = remote?.candidateType ?? 'unknown'
+    const localAddress = local?.address || '-'
+    const remoteAddress = remote?.address || '-'
+    const localPort = local?.port ?? null
+    const remotePort = remote?.port ?? null
+    const protocol = local?.protocol || '-'
+    // Chrome 默认会用 mDNS 混淆 host 候选地址（xxx.local），地址里看不到真实网卡 IP
+    const mdns = /\.local$/i.test(localAddress)
     const kind: IcePathKind =
       localType === 'relay' || remoteType === 'relay'
         ? 'relay'
@@ -339,19 +382,31 @@ export class FiledropSession {
               ? 'host'
               : (localType as IcePathKind) || 'unknown'
 
+    const finalKind: IcePathKind = ['host', 'srflx', 'prflx', 'relay'].includes(
+      kind,
+    )
+      ? kind
+      : 'unknown'
+    const detail = `${iceDetail(localType, remoteType)}\n本端 ${localAddress}${localPort ? `:${localPort}` : ''} · 对端 ${remoteAddress}${remotePort ? `:${remotePort}` : ''} · ${protocol}${mdns ? '（mDNS 已隐藏真实 IP）' : ''}`
+
     return {
-      kind: ['host', 'srflx', 'prflx', 'relay'].includes(kind) ? kind : 'unknown',
-      label: labelForIce(
-        ['host', 'srflx', 'prflx', 'relay'].includes(kind) ? kind : 'unknown',
-      ),
+      kind: finalKind,
+      label: labelForIce(finalKind),
       localType,
       remoteType,
+      detail,
+      localAddress,
+      localPort,
+      remoteAddress,
+      remotePort,
+      protocol,
+      mdns,
     }
   }
 
   /** 测速期间不跑文件传输，避免两条流互相干扰 */
   private isSpeedActive() {
-    return Boolean(this.speedSend || this.speedRecv)
+    return this.speed.state === 'testing'
   }
 
   private emitSpeed(gen = this.speedGen) {
@@ -361,19 +416,24 @@ export class FiledropSession {
 
   private resetSpeed() {
     this.speedGen += 1
+    if (this.speedTimer) {
+      clearTimeout(this.speedTimer)
+      this.speedTimer = null
+    }
     this.speedSend = null
     this.speedRecv = null
+    this.speedSendDone = false
+    this.speedRecvDone = false
     this.speed = { ...IDLE_SPEED }
     this.emitSpeed()
   }
 
   /**
-   * 联通后自动测速：offer 先发，answer 收完反向再测一次，
-   * 这样两端都能拿到自己的上行 / 下行速率。
+   * 联通后两端各自独立测一次：一边发样本、一边收对端样本。
+   * 不再依赖「谁先发、谁反向」的链式触发，避免任一端卡住导致下行测不到。
    */
   private startSpeedTest() {
-    if (this.isSpeedActive()) return
-    if (this.sending || this.incoming.size > 0 || this.activeRecvId) return
+    if (this.speed.state !== 'idle') return
     if (!this.channel || this.channel.readyState !== 'open') return
 
     const gen = this.speedGen
@@ -381,8 +441,11 @@ export class FiledropSession {
     const buf = new Uint8Array(SPEED_CHUNK)
     for (let i = 0; i < buf.length; i += 1) buf[i] = i & 0xff
 
-    this.speed = { ...this.speed, state: 'testing' }
+    this.speed = { state: 'testing', sendMbps: null, recvMbps: null, bytes: 0 }
+    this.speedSendDone = false
+    this.speedRecvDone = false
     this.emitSpeed(gen)
+
     this.speedSend = {
       id,
       sent: 0,
@@ -391,6 +454,33 @@ export class FiledropSession {
     }
     this.dcSendJson({ type: 'speed-start', id, bytes: SPEED_MAX_BYTES })
     void this.runSpeedSend(gen)
+
+    // 兜底：对端不配合或链路异常时，别让 UI 永远停在「测速中」
+    this.speedTimer = setTimeout(() => {
+      if (gen !== this.speedGen) return
+      this.speedSend = null
+      this.speedRecv = null
+      if (this.speed.sendMbps == null) this.speed.sendMbps = 0
+      if (this.speed.recvMbps == null) this.speed.recvMbps = 0
+      this.speed.state =
+        (this.speed.sendMbps ?? 0) > 0 && (this.speed.recvMbps ?? 0) > 0
+          ? 'done'
+          : 'failed'
+      this.speedTimer = null
+      this.emitSpeed(gen)
+    }, 5000)
+  }
+
+  private checkSpeedDone(gen: number) {
+    if (gen !== this.speedGen) return
+    if (!this.speedSendDone || !this.speedRecvDone) return
+    if (this.speedTimer) {
+      clearTimeout(this.speedTimer)
+      this.speedTimer = null
+    }
+    const ok = (this.speed.sendMbps ?? 0) > 0 && (this.speed.recvMbps ?? 0) > 0
+    this.speed.state = ok ? 'done' : 'failed'
+    this.emitSpeed(gen)
   }
 
   private async runSpeedSend(gen: number) {
@@ -418,24 +508,25 @@ export class FiledropSession {
       if (gen !== this.speedGen) return
       this.speedSend = null
       const ms = Math.max(1, performance.now() - st.startedAt)
-      const mbps = (st.sent * 8) / ms / 1000
-      this.speed = {
-        state: this.speed.recvMbps == null ? 'testing' : 'done',
-        sendMbps: mbps,
-        recvMbps: this.speed.recvMbps,
-        bytes: st.sent,
-      }
-      this.emitSpeed(gen)
+      this.speed.sendMbps = (st.sent * 8) / ms / 1000
+      this.speed.bytes = st.sent
+      this.speedSendDone = true
+      this.checkSpeedDone(gen)
       this.dcSendJson({ type: 'speed-end', id: st.id, bytes: st.sent, ms })
     } catch {
-      if (gen === this.speedGen) this.speedSend = null
+      if (gen === this.speedGen) {
+        this.speedSend = null
+        this.speedSendDone = true
+        this.checkSpeedDone(gen)
+      }
     }
   }
 
   private beginSpeedRecv(id: string) {
-    this.speedRecv = { id, received: 0, startedAt: performance.now() }
-    this.speed = { ...this.speed, state: 'testing' }
-    this.emitSpeed()
+    // 对端可能先于本端 onopen 发来测速，这里补一次启动，避免漏掉下行样本
+    if (this.speed.state === 'idle') this.startSpeedTest()
+    if (this.speed.state !== 'testing') return
+    this.speedRecv = { peerId: id, received: 0, startedAt: performance.now() }
   }
 
   private onSpeedChunk(buf: ArrayBuffer) {
@@ -445,20 +536,16 @@ export class FiledropSession {
   }
 
   private finishSpeedRecv(id: string, fallbackBytes: number) {
+    const gen = this.speedGen
     const st = this.speedRecv
-    if (!st || st.id !== id) return
+    if (!st || st.peerId !== id) return
     this.speedRecv = null
     const bytes = st.received || fallbackBytes
     const ms = Math.max(1, performance.now() - st.startedAt)
-    const mbps = (bytes * 8) / ms / 1000
-    this.speed = {
-      state: this.speed.sendMbps == null ? 'testing' : 'done',
-      sendMbps: this.speed.sendMbps,
-      recvMbps: mbps,
-      bytes,
-    }
-    this.emitSpeed()
-    if (this.role === 'answer') this.startSpeedTest()
+    this.speed.recvMbps = (bytes * 8) / ms / 1000
+    if (!this.speed.bytes) this.speed.bytes = bytes
+    this.speedRecvDone = true
+    this.checkSpeedDone(gen)
   }
 
   async requestDownload(meta: FileMeta) {
@@ -567,7 +654,7 @@ export class FiledropSession {
       this.handlers.onStatus('可以传文件了', 'ok')
       this.handlers.onChannelOpen()
       this.sendList()
-      if (this.role === 'offer') this.startSpeedTest()
+      if (this.speed.state === 'idle') this.startSpeedTest()
       void this.detectIcePath().then((info) => {
         if (info) this.handlers.onIcePath?.(info)
       })
