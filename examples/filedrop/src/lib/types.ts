@@ -39,3 +39,14 @@ export type IcePathInfo = {
   localType: string
   remoteType: string
 }
+
+/** 联通后通过 DataChannel 实测的 P2P 速率 */
+export type SpeedInfo = {
+  state: 'idle' | 'testing' | 'done'
+  /** 本端发送方向 Mbps（对端接收统计） */
+  sendMbps: number | null
+  /** 本端接收方向 Mbps（本端接收统计） */
+  recvMbps: number | null
+  /** 最后一次测速实际传输的字节数 */
+  bytes: number
+}

@@ -18,6 +18,7 @@ import type {
   IcePathInfo,
   LocalFile,
   Role,
+  SpeedInfo,
   TransferProgress,
 } from './lib/types'
 import { ConnectStep } from './steps/ConnectStep'
@@ -36,6 +37,7 @@ export default function App() {
   const [mine, setMine] = useState<LocalFile[]>([])
   const [peer, setPeer] = useState<FileMeta[]>([])
   const [icePath, setIcePath] = useState<IcePathInfo | null>(null)
+  const [speed, setSpeed] = useState<SpeedInfo | null>(null)
   const [status, setStatus] = useState<AppStatus>(INITIAL_STATUS)
   const [progress, setProgress] = useState<TransferProgress | null>(null)
   const [resetKey, setResetKey] = useState(0)
@@ -55,6 +57,7 @@ export default function App() {
       },
       onPeerList: setPeer,
       onIcePath: setIcePath,
+      onSpeed: setSpeed,
     })
     sessionRef.current = s
     return s
@@ -67,6 +70,7 @@ export default function App() {
     setRoomId(nextRoom)
     setPeer([])
     setIcePath(null)
+    setSpeed(null)
     try {
       await session.connect(nextWs, nextRoom, nextRole)
     } catch {
@@ -86,6 +90,7 @@ export default function App() {
     setMine([])
     setPeer([])
     setIcePath(null)
+    setSpeed(null)
     setProgress(null)
     setStatus(INITIAL_STATUS)
     setResetKey((k) => k + 1)
@@ -158,6 +163,7 @@ export default function App() {
           mine={mine}
           peer={peer}
           icePath={icePath}
+          speed={speed}
           progress={progress}
           onAdd={(files) => setMine(session.addFiles(files))}
           onRemove={(id) => setMine(session.removeFile(id))}

@@ -5,6 +5,7 @@ import type {
   IcePathKind,
   LocalFile,
   Role,
+  SpeedInfo,
   TransferProgress,
 } from './types'
 import { fmtSize, uid } from './utils'
@@ -38,6 +39,7 @@ export type SessionHandlers = {
   onPeerList: (files: FileMeta[]) => void
   onProgress?: (progress: TransferProgress | null) => void
   onIcePath?: (info: IcePathInfo) => void
+  onSpeed?: (info: SpeedInfo) => void
 }
 
 type IncomingSlot = {
@@ -45,6 +47,21 @@ type IncomingSlot = {
   received: number
   parts: BlobPart[]
   writable: FileSystemWritableFileStream | null
+}
+
+/** 测速发送端：单方向最多发 SPEED_MAX_BYTES 或 SPEED_MAX_MS，先到为准 */
+type SpeedSend = {
+  id: string
+  sent: number
+  startedAt: number
+  buffer: ArrayBuffer
+}
+
+/** 测速接收端：按收到的字节数与耗时算实际吞吐 */
+type SpeedRecv = {
+  id: string
+  received: number
+  startedAt: number
 }
 
 function labelForIce(kind: IcePathKind): string {
@@ -69,6 +86,18 @@ const MAX_BUFFERED = 2 * 1024 * 1024
 const LOW_THRESHOLD = 512 * 1024
 /** 超过此大小走 File System Access 直写磁盘 */
 const LARGE_FILE = 256 * 1024 * 1024
+
+/** 测速：单方向最多 8 MB / 1.5 秒，避免拖慢进入传文件 */
+const SPEED_MAX_BYTES = 8 * 1024 * 1024
+const SPEED_MAX_MS = 1500
+const SPEED_CHUNK = 64 * 1024
+
+const IDLE_SPEED: SpeedInfo = {
+  state: 'idle',
+  sendMbps: null,
+  recvMbps: null,
+  bytes: 0,
+}
 
 function progressOf(
   id: string,
@@ -128,6 +157,11 @@ export class FiledropSession {
   private lastProgressAt = 0
   /** 串行处理收到的消息，避免 write 交错 */
   private recvQueue: Promise<void> = Promise.resolve()
+  private speedSend: SpeedSend | null = null
+  private speedRecv: SpeedRecv | null = null
+  private speed: SpeedInfo = { ...IDLE_SPEED }
+  /** 测速代次，重置/重连后丢弃在途回调 */
+  private speedGen = 0
   private handlers: SessionHandlers
 
   constructor(handlers: SessionHandlers) {
@@ -315,6 +349,118 @@ export class FiledropSession {
     }
   }
 
+  /** 测速期间不跑文件传输，避免两条流互相干扰 */
+  private isSpeedActive() {
+    return Boolean(this.speedSend || this.speedRecv)
+  }
+
+  private emitSpeed(gen = this.speedGen) {
+    if (gen !== this.speedGen) return
+    this.handlers.onSpeed?.({ ...this.speed })
+  }
+
+  private resetSpeed() {
+    this.speedGen += 1
+    this.speedSend = null
+    this.speedRecv = null
+    this.speed = { ...IDLE_SPEED }
+    this.emitSpeed()
+  }
+
+  /**
+   * 联通后自动测速：offer 先发，answer 收完反向再测一次，
+   * 这样两端都能拿到自己的上行 / 下行速率。
+   */
+  private startSpeedTest() {
+    if (this.isSpeedActive()) return
+    if (this.sending || this.incoming.size > 0 || this.activeRecvId) return
+    if (!this.channel || this.channel.readyState !== 'open') return
+
+    const gen = this.speedGen
+    const id = uid()
+    const buf = new Uint8Array(SPEED_CHUNK)
+    for (let i = 0; i < buf.length; i += 1) buf[i] = i & 0xff
+
+    this.speed = { ...this.speed, state: 'testing' }
+    this.emitSpeed(gen)
+    this.speedSend = {
+      id,
+      sent: 0,
+      startedAt: performance.now(),
+      buffer: buf.buffer,
+    }
+    this.dcSendJson({ type: 'speed-start', id, bytes: SPEED_MAX_BYTES })
+    void this.runSpeedSend(gen)
+  }
+
+  private async runSpeedSend(gen: number) {
+    const st = this.speedSend
+    const ch = this.channel
+    if (!st || !ch) return
+    try {
+      while (
+        st.sent < SPEED_MAX_BYTES &&
+        performance.now() - st.startedAt < SPEED_MAX_MS
+      ) {
+        if (ch.readyState !== 'open') break
+        while (ch.bufferedAmount > MAX_BUFFERED) {
+          await Promise.race([
+            this.waitBufferedLow(),
+            new Promise<void>((resolve) => setTimeout(resolve, 500)),
+          ])
+          if (ch.readyState !== 'open') break
+        }
+        if (ch.readyState !== 'open') break
+        const remain = Math.min(SPEED_CHUNK, SPEED_MAX_BYTES - st.sent)
+        ch.send(remain === SPEED_CHUNK ? st.buffer : st.buffer.slice(0, remain))
+        st.sent += remain
+      }
+      if (gen !== this.speedGen) return
+      this.speedSend = null
+      const ms = Math.max(1, performance.now() - st.startedAt)
+      const mbps = (st.sent * 8) / ms / 1000
+      this.speed = {
+        state: this.speed.recvMbps == null ? 'testing' : 'done',
+        sendMbps: mbps,
+        recvMbps: this.speed.recvMbps,
+        bytes: st.sent,
+      }
+      this.emitSpeed(gen)
+      this.dcSendJson({ type: 'speed-end', id: st.id, bytes: st.sent, ms })
+    } catch {
+      if (gen === this.speedGen) this.speedSend = null
+    }
+  }
+
+  private beginSpeedRecv(id: string) {
+    this.speedRecv = { id, received: 0, startedAt: performance.now() }
+    this.speed = { ...this.speed, state: 'testing' }
+    this.emitSpeed()
+  }
+
+  private onSpeedChunk(buf: ArrayBuffer) {
+    const st = this.speedRecv
+    if (!st) return
+    st.received += buf.byteLength
+  }
+
+  private finishSpeedRecv(id: string, fallbackBytes: number) {
+    const st = this.speedRecv
+    if (!st || st.id !== id) return
+    this.speedRecv = null
+    const bytes = st.received || fallbackBytes
+    const ms = Math.max(1, performance.now() - st.startedAt)
+    const mbps = (bytes * 8) / ms / 1000
+    this.speed = {
+      state: this.speed.sendMbps == null ? 'testing' : 'done',
+      sendMbps: this.speed.sendMbps,
+      recvMbps: mbps,
+      bytes,
+    }
+    this.emitSpeed()
+    if (this.role === 'answer') this.startSpeedTest()
+  }
+
   async requestDownload(meta: FileMeta) {
     if (!this.isChannelOpen()) {
       this.handlers.onStatus('还没连上', 'err')
@@ -322,6 +468,10 @@ export class FiledropSession {
     }
     if (this.incoming.size > 0 || this.activeRecvId || this.sending) {
       this.handlers.onStatus('已有传输在进行', 'warn')
+      return
+    }
+    if (this.isSpeedActive()) {
+      this.handlers.onStatus('测速中，稍等一下', 'warn')
       return
     }
 
@@ -381,6 +531,7 @@ export class FiledropSession {
     this.activeRecvId = null
     this.recvQueue = Promise.resolve()
     this.progressGen += 1
+    this.resetSpeed()
     this.handlers.onProgress?.(null)
     if (resetRoom) this.roomId = ''
     this.handlers.onPeerList([])
@@ -416,6 +567,7 @@ export class FiledropSession {
       this.handlers.onStatus('可以传文件了', 'ok')
       this.handlers.onChannelOpen()
       this.sendList()
+      if (this.role === 'offer') this.startSpeedTest()
       void this.detectIcePath().then((info) => {
         if (info) this.handlers.onIcePath?.(info)
       })
@@ -428,6 +580,7 @@ export class FiledropSession {
     channel.onclose = () => {
       void this.abortIncoming()
       this.sending = false
+      this.resetSpeed()
       this.handlers.onStatus('断开了', 'warn')
       this.handlers.onChannelClose()
       this.handlers.onPeerList([])
@@ -597,14 +750,16 @@ export class FiledropSession {
 
   private async onChannelMessage(data: unknown) {
     if (data instanceof ArrayBuffer) {
-      await this.onBinaryChunk(data)
+      if (this.speedRecv) this.onSpeedChunk(data)
+      else await this.onBinaryChunk(data)
       return
     }
     if (ArrayBuffer.isView(data)) {
       const view = data as ArrayBufferView
       const copy = new Uint8Array(view.byteLength)
       copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
-      await this.onBinaryChunk(copy.buffer)
+      if (this.speedRecv) this.onSpeedChunk(copy.buffer)
+      else await this.onBinaryChunk(copy.buffer)
       return
     }
 
@@ -615,6 +770,14 @@ export class FiledropSession {
       return
     }
 
+    if (msg.type === 'speed-start' && typeof msg.id === 'string') {
+      this.beginSpeedRecv(msg.id)
+      return
+    }
+    if (msg.type === 'speed-end' && typeof msg.id === 'string') {
+      this.finishSpeedRecv(msg.id, Number(msg.bytes) || 0)
+      return
+    }
     if (msg.type === 'list' && Array.isArray(msg.files)) {
       this.handlers.onPeerList(msg.files as FileMeta[])
       return
@@ -737,7 +900,7 @@ export class FiledropSession {
       this.dcSendJson({ type: 'error', message: 'file not found', id })
       return
     }
-    if (this.sending) {
+    if (this.sending || this.isSpeedActive()) {
       this.dcSendJson({ type: 'error', message: 'busy', id })
       return
     }

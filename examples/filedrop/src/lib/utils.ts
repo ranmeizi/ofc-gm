@@ -17,6 +17,12 @@ export function fmtSize(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
+/** 测速结果展示：保留 1 位，超过 100 取整 */
+export function fmtMbps(n: number | null): string {
+  if (n == null || !Number.isFinite(n)) return '—'
+  return n >= 100 ? n.toFixed(0) : n.toFixed(1)
+}
+
 export const STORAGE_WS = 'ofc-filedrop-ws'
 
 /** 默认同域信令：https 页用 wss，开发用本机 8787 */

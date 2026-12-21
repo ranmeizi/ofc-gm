@@ -1,4 +1,5 @@
 import { Box, Button, Chip, Stack, Typography } from '@mui/material'
+import SpeedIcon from '@mui/icons-material/Speed'
 import { MinePanel } from '../components/MinePanel'
 import { PeerPanel } from '../components/PeerPanel'
 import { TransferProgress } from '../components/TransferProgress'
@@ -6,13 +7,16 @@ import type {
   FileMeta,
   IcePathInfo,
   LocalFile,
+  SpeedInfo,
   TransferProgress as TransferProgressInfo,
 } from '../lib/types'
+import { fmtMbps, fmtSize } from '../lib/utils'
 
 type Props = {
   mine: LocalFile[]
   peer: FileMeta[]
   icePath: IcePathInfo | null
+  speed: SpeedInfo | null
   progress: TransferProgressInfo | null
   onAdd: (files: FileList) => void
   onRemove: (id: string) => void
@@ -31,6 +35,7 @@ export function TransferStep({
   mine,
   peer,
   icePath,
+  speed,
   progress,
   onAdd,
   onRemove,
@@ -62,6 +67,20 @@ export function TransferStep({
           ) : (
             <Chip size="small" variant="outlined" label="检测路径中…" />
           )}
+          {speed && speed.state !== 'idle' ? (
+            <Chip
+              size="small"
+              variant="outlined"
+              color={speed.state === 'done' ? 'success' : 'warning'}
+              icon={<SpeedIcon />}
+              label={
+                speed.state === 'testing'
+                  ? '测速中…'
+                  : `↑ ${fmtMbps(speed.sendMbps)} / ↓ ${fmtMbps(speed.recvMbps)} Mbps`
+              }
+              title={`P2P 实测 · 上行 ${fmtMbps(speed.sendMbps)} Mbps · 下行 ${fmtMbps(speed.recvMbps)} Mbps · 样本 ${fmtSize(speed.bytes)}`}
+            />
+          ) : null}
         </Stack>
         <Button variant="text" color="inherit" onClick={onLeave}>
           退出
