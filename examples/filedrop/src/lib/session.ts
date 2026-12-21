@@ -64,15 +64,15 @@ type SpeedRecv = {
   startedAt: number
 }
 
-function labelForIce(kind: IcePathKind, hostOnly: boolean): string {
+function labelForIce(kind: IcePathKind): string {
   switch (kind) {
     case 'host':
       return '直连 · host'
     case 'srflx':
       return 'STUN 打洞'
     case 'prflx':
-      // host-only 下 prflx 是 mDNS 解析出的真实内网 IP，本质仍是局域网直连
-      return hostOnly ? '直连 · prflx' : '打洞 · prflx'
+      // prflx 是 ICE 检查时发现的 P2P 地址，不经过任何中继，本质就是两端直连
+      return '直连 · prflx'
     case 'relay':
       return 'TURN 中继'
     default:
@@ -80,14 +80,16 @@ function labelForIce(kind: IcePathKind, hostOnly: boolean): string {
   }
 }
 
-/** 候选组合的可读说明，帮助判断「同网却走 STUN」的原因 */
+/** 候选组合的可读说明，帮助判断走的是内网直连、打洞还是中继 */
 function iceDetail(local: string, remote: string, hostOnly: boolean): string {
   const combo = `本端 ${local} ↔ 对端 ${remote}`
   if (local === 'host' && remote === 'host') return `局域网直连 · ${combo}`
   if (local === 'relay' || remote === 'relay') return `中继转发 · ${combo}`
   if (local === 'srflx' && remote === 'srflx') return `双向 STUN 映射 · ${combo}`
-  if (hostOnly && (local === 'prflx' || remote === 'prflx')) {
-    return `局域网直连（mDNS 解析出内网地址）· ${combo}`
+  if (local === 'prflx' || remote === 'prflx') {
+    return hostOnly
+      ? `局域网直连（mDNS 解析出内网地址）· ${combo}`
+      : `P2P 直连（peer-reflexive 地址）· ${combo}`
   }
   if (local === 'host' || remote === 'host') return `单端 NAT 映射 · ${combo}`
   return `NAT 打洞 · ${combo}`
@@ -190,15 +192,15 @@ export class FiledropSession {
     this.handlers = handlers
   }
 
-  /** 连接中的提示：host-only 说内网直连，逃生舱模式说打洞 */
+  /** 连接中的提示：host-only 说内网直连，默认模式说连接中（先试 host 再兜底） */
   private connectingText() {
-    return this.hostOnly ? '内网直连中…' : '打洞中…'
+    return this.hostOnly ? '内网直连中…' : '连接中…'
   }
 
   private failureText() {
     return this.hostOnly
       ? '直连失败，确认两端在同一局域网'
-      : '打洞失败，换个网络或稍后重试'
+      : '连不上，换个网络或稍后重试'
   }
 
   getRoomId() {
@@ -354,7 +356,7 @@ export class FiledropSession {
     if (!pair) {
       return {
         kind: 'unknown',
-        label: labelForIce('unknown', this.hostOnly),
+        label: labelForIce('unknown'),
         localType: '-',
         remoteType: '-',
         detail: '尚无可用候选对',
@@ -398,7 +400,7 @@ export class FiledropSession {
 
     return {
       kind: finalKind,
-      label: labelForIce(finalKind, this.hostOnly),
+      label: labelForIce(finalKind),
       localType,
       remoteType,
       detail,
