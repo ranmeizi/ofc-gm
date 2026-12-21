@@ -153,6 +153,8 @@ export class FiledropSession {
   private pc: RTCPeerConnection | null = null
   private channel: RTCDataChannel | null = null
   private role: Role | null = null
+  /** 默认 host-only；逃生舱启用 STUN/TURN 时为 false */
+  private hostOnly = true
   private roomId = ''
   private offerSent = false
   private answerSent = false
@@ -181,6 +183,17 @@ export class FiledropSession {
     this.handlers = handlers
   }
 
+  /** 连接中的提示：host-only 说内网直连，逃生舱模式说打洞 */
+  private connectingText() {
+    return this.hostOnly ? '内网直连中…' : '打洞中…'
+  }
+
+  private failureText() {
+    return this.hostOnly
+      ? '直连失败，确认两端在同一局域网'
+      : '打洞失败，换个网络或稍后重试'
+  }
+
   getRoomId() {
     return this.roomId
   }
@@ -201,11 +214,14 @@ export class FiledropSession {
     this.answerSent = false
     this.remoteDescSet = false
     this.pendingCandidates = []
+    const iceServers = resolveIceServers()
+    this.hostOnly = iceServers.length === 0
     this.handlers.onStatus(role === 'answer' ? '生成中…' : '输入中…', 'warn')
 
     this.pc = new RTCPeerConnection({
-      iceServers: resolveIceServers(),
-      iceCandidatePoolSize: 4,
+      iceServers,
+      // host-only 无需预收集（只有 host 候选，连接时即时生成）
+      iceCandidatePoolSize: this.hostOnly ? 0 : 4,
     })
 
     this.pc.onicecandidate = (ev) => {
@@ -220,9 +236,9 @@ export class FiledropSession {
 
     this.pc.oniceconnectionstatechange = () => {
       const s = this.pc?.iceConnectionState
-      if (s === 'checking') this.handlers.onStatus('打洞中…', 'warn')
+      if (s === 'checking') this.handlers.onStatus(this.connectingText(), 'warn')
       if (s === 'failed') {
-        this.handlers.onStatus('打洞失败，换个网络或稍后重试', 'err')
+        this.handlers.onStatus(this.failureText(), 'err')
       }
       if (s === 'disconnected') {
         this.handlers.onStatus('连接不稳…', 'warn')
@@ -231,7 +247,7 @@ export class FiledropSession {
 
     this.pc.onconnectionstatechange = () => {
       if (this.pc?.connectionState === 'failed') {
-        this.handlers.onStatus('打洞失败，换个网络或稍后重试', 'err')
+        this.handlers.onStatus(this.failureText(), 'err')
       }
     }
 
@@ -335,42 +351,26 @@ export class FiledropSession {
         localType: '-',
         remoteType: '-',
         detail: '尚无可用候选对',
-        localAddress: '-',
-        localPort: null,
-        remoteAddress: '-',
-        remotePort: null,
-        protocol: '-',
-        mdns: false,
       }
     }
 
-    type CandidateStats = RTCStats & {
-      candidateType?: string
-      address?: string
-      port?: number
-      protocol?: string
-      candidate?: string
-    }
     const p = pair as RTCStats & {
       localCandidateId?: string
       remoteCandidateId?: string
     }
     const local = p.localCandidateId
-      ? (stats.get(p.localCandidateId) as CandidateStats | undefined)
+      ? (stats.get(p.localCandidateId) as
+          | (RTCStats & { candidateType?: string })
+          | undefined)
       : undefined
     const remote = p.remoteCandidateId
-      ? (stats.get(p.remoteCandidateId) as CandidateStats | undefined)
+      ? (stats.get(p.remoteCandidateId) as
+          | (RTCStats & { candidateType?: string })
+          | undefined)
       : undefined
 
     const localType = local?.candidateType ?? 'unknown'
     const remoteType = remote?.candidateType ?? 'unknown'
-    const localAddress = local?.address || '-'
-    const remoteAddress = remote?.address || '-'
-    const localPort = local?.port ?? null
-    const remotePort = remote?.port ?? null
-    const protocol = local?.protocol || '-'
-    // Chrome 默认会用 mDNS 混淆 host 候选地址（xxx.local），地址里看不到真实网卡 IP
-    const mdns = /\.local$/i.test(localAddress)
     const kind: IcePathKind =
       localType === 'relay' || remoteType === 'relay'
         ? 'relay'
@@ -387,7 +387,7 @@ export class FiledropSession {
     )
       ? kind
       : 'unknown'
-    const detail = `${iceDetail(localType, remoteType)}\n本端 ${localAddress}${localPort ? `:${localPort}` : ''} · 对端 ${remoteAddress}${remotePort ? `:${remotePort}` : ''} · ${protocol}${mdns ? '（mDNS 已隐藏真实 IP）' : ''}`
+    const detail = iceDetail(localType, remoteType)
 
     return {
       kind: finalKind,
@@ -395,12 +395,6 @@ export class FiledropSession {
       localType,
       remoteType,
       detail,
-      localAddress,
-      localPort,
-      remoteAddress,
-      remotePort,
-      protocol,
-      mdns,
     }
   }
 
@@ -753,7 +747,7 @@ export class FiledropSession {
           sdp: this.pc.localDescription!.sdp,
         },
       })
-      this.handlers.onStatus('打洞中…', 'warn')
+      this.handlers.onStatus(this.connectingText(), 'warn')
     } catch {
       this.offerSent = false
       this.handlers.onStatus('连不上，稍后再试', 'err')
@@ -790,12 +784,12 @@ export class FiledropSession {
           sdp: this.pc.localDescription!.sdp,
         },
       })
-      this.handlers.onStatus('打洞中…', 'warn')
+      this.handlers.onStatus(this.connectingText(), 'warn')
     } else if (this.role === 'offer' && init.type === 'answer') {
       await this.pc.setRemoteDescription(init)
       this.remoteDescSet = true
       await this.flushCandidates()
-      this.handlers.onStatus('打洞中…', 'warn')
+      this.handlers.onStatus(this.connectingText(), 'warn')
     }
   }
 

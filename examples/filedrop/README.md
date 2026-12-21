@@ -10,6 +10,18 @@ pnpm --filter @ofc-gm/example-filedrop preview  # 本地预览 dist
 
 联通后两端会**各自独立**在 DataChannel 上测一次上下行（单方向最多 8 MB / 1.5 秒，5 秒超时兜底），结果以 Chip 显示在「传文件」页标题旁：`↑ 上行 / ↓ 下行 Mbps`，悬停可看样本量。不依赖「谁先发、谁反向」的链式触发，任一端晚 open 也能测到下行。测速期间文件传输会短暂排队。
 
-ICE 路径 Chip 的tooltip 会显示候选组合（如「单端 NAT 映射 · 本端 host ↔ 对端 srflx」）。同一 WiFi 仍可能显示 STUN：常见于 AP 客户端隔离、mDNS host 候选不被对端解析、一端有 VPN/多网卡，或设备实际走了不同网络。
+### 网络：默认强制内网直连（host-only）
 
-联通后还会单独显示一个 Chip，展示**本端实际使用的网卡 IP:端口**（等宽字体）；悬停可见对端地址、协议、候选类型。注意 Chrome 默认会对 host 候选做 mDNS 混淆，此时地址显示为 `xxx.local` 而非真实 IP，这是浏览器隐私行为，tooltip 会标注。
+`iceServers` 默认为空，**不配置任何 STUN/TURN**，浏览器只收集 host 候选。两端在同一局域网内直接连通，速度就是局域网速度；**跨网将无法连接**——这是刻意取舍，终端用户零配置。
+
+- WebRTC 的 ICE 本来就优先 host（`host > srflx > relay`），但配了 STUN 后仍会生成 srflx 候选，在 mDNS 组播不通时退回 STUN。去掉 STUN/TURN 从源头保证只走内网。
+- 路径 Chip 显示 `直连 · host` 即为内网直连；连不上时提示「确认两端在同一局域网」。
+- 界面**不展示网卡 IP**：浏览器默认对 host 候选做 mDNS 混淆（真实 IP 替换成 `xxx.local`），前端无法关闭，展示只会误导，故只保留直连状态与实测速率。
+
+**开发者逃生舱**（跨网联调用，终端用户无需关心）：在控制台执行
+```js
+localStorage.setItem('ofc-filedrop-ice', 'full')          // 恢复内置 STUN + TURN
+localStorage.setItem('ofc-filedrop-ice', JSON.stringify([{ urls: 'stun:stun.l.google.com:19302' }]))  // 自定义
+localStorage.removeItem('ofc-filedrop-ice')               // 回到 host-only
+```
+（`src/lib/ice.ts` 的 `resolveIceServers()` 是唯一入口。）

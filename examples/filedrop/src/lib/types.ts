@@ -40,18 +40,6 @@ export type IcePathInfo = {
   remoteType: string
   /** 候选组合说明，例如「本端 host ↔ 对端 srflx」 */
   detail: string
-  /** 本端实际使用的候选地址（host 即网卡 IP；mDNS 时是 xxx.local） */
-  localAddress: string
-  /** 本端端口 */
-  localPort: number | null
-  /** 对端实际使用的候选地址 */
-  remoteAddress: string
-  /** 对端端口 */
-  remotePort: number | null
-  /** 传输协议：udp / tcp */
-  protocol: string
-  /** 地址是否被浏览器 mDNS 隐藏 */
-  mdns: boolean
 }
 
 /** 联通后通过 DataChannel 实测的 P2P 速率 */

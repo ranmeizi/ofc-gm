@@ -1,13 +1,17 @@
 /**
- * ICE：STUN + 可选 TURN（账号走 Vite 环境变量）
+ * ICE：默认强制 host-only（内网直连）
  *
- * .env / .env.local：
- *   VITE_TURN_USERNAME=...
- *   VITE_TURN_PASSWORD=...
- *   VITE_TURN_HOST=asia.relay.metered.ca   # 可选
+ * 不提供任何 STUN / TURN 时，浏览器只会收集 host 候选。两端在同一局域网内
+ * 靠 mDNS（.local）解析互相找到对方，速度就是局域网速度。代价是跨网无法连接
+ * ——这是刻意取舍，终端用户零配置。
  *
- * 也可用 localStorage 整表覆盖：
- *   localStorage.setItem('ofc-filedrop-ice', JSON.stringify([...]))
+ * 开发者跨网联调的逃生舱（控制台执行，不影响普通用户）：
+ *   localStorage.setItem('ofc-filedrop-ice', 'full')        // 用内置 STUN + TURN
+ *   localStorage.setItem('ofc-filedrop-ice', JSON.stringify([...]))  // 自定义列表
+ *   localStorage.removeItem('ofc-filedrop-ice')              // 回到 host-only
+ *
+ * 逃生舱 'full' 用到的 TURN 账号走环境变量（仅 build / dev 注入）：
+ *   VITE_TURN_USERNAME / VITE_TURN_PASSWORD / VITE_TURN_HOST（可选）
  */
 
 const TURN_USER = import.meta.env.VITE_TURN_USERNAME as string | undefined
@@ -16,7 +20,7 @@ const TURN_HOST =
   (import.meta.env.VITE_TURN_HOST as string | undefined) ||
   'asia.relay.metered.ca'
 
-function buildIceServers(): RTCIceServer[] {
+function buildFullIceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -37,18 +41,24 @@ function buildIceServers(): RTCIceServer[] {
   return servers
 }
 
-export const ICE_SERVERS: RTCIceServer[] = buildIceServers()
+/** 完整的 STUN + TURN 列表，仅开发者逃生舱 'full' 时启用 */
+const FULL_ICE_SERVERS: RTCIceServer[] = buildFullIceServers()
 
 const STORAGE_ICE = 'ofc-filedrop-ice'
 
+/**
+ * 默认返回空数组 → 浏览器只收集 host 候选（内网直连）。
+ * 只有显式设置 localStorage 逃生舱时才返回 STUN/TURN 列表。
+ */
 export function resolveIceServers(): RTCIceServer[] {
   try {
     const raw = localStorage.getItem(STORAGE_ICE)
-    if (!raw) return ICE_SERVERS
+    if (!raw) return []
+    if (raw === 'full') return FULL_ICE_SERVERS
     const parsed = JSON.parse(raw) as RTCIceServer[]
     if (Array.isArray(parsed) && parsed.length) return parsed
   } catch {
-    //
+    // 非法配置回落到 host-only
   }
-  return ICE_SERVERS
+  return []
 }

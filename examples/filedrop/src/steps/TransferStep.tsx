@@ -1,6 +1,5 @@
 import { Box, Button, Chip, Stack, Typography } from '@mui/material'
 import SpeedIcon from '@mui/icons-material/Speed'
-import NetworkIcon from '@mui/icons-material/Public'
 import { MinePanel } from '../components/MinePanel'
 import { PeerPanel } from '../components/PeerPanel'
 import { TransferProgress } from '../components/TransferProgress'
@@ -68,18 +67,6 @@ export function TransferStep({
           ) : (
             <Chip size="small" variant="outlined" label="检测路径中…" />
           )}
-          {icePath && icePath.localAddress !== '-' ? (
-            <Chip
-              size="small"
-              variant="outlined"
-              icon={<NetworkIcon />}
-              label={`${icePath.localAddress}${icePath.localPort ? `:${icePath.localPort}` : ''}`}
-              title={icePath.mdns
-                ? `本端网卡地址被浏览器 mDNS 隐藏（${icePath.localAddress}）。真实 IP 看不到，属正常隐私行为。`
-                : `本端实际使用的网卡地址 · ${icePath.protocol.toUpperCase()}\n${icePath.detail}`}
-              sx={{ fontFamily: '"IBM Plex Mono", monospace' }}
-            />
-          ) : null}
           {speed && speed.state !== 'idle' ? (
             <Chip
               size="small"
