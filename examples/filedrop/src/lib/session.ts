@@ -64,14 +64,15 @@ type SpeedRecv = {
   startedAt: number
 }
 
-function labelForIce(kind: IcePathKind): string {
+function labelForIce(kind: IcePathKind, hostOnly: boolean): string {
   switch (kind) {
     case 'host':
       return '直连 · host'
     case 'srflx':
       return 'STUN 打洞'
     case 'prflx':
-      return 'STUN 打洞 · prflx'
+      // host-only 下 prflx 是 mDNS 解析出的真实内网 IP，本质仍是局域网直连
+      return hostOnly ? '直连 · prflx' : '打洞 · prflx'
     case 'relay':
       return 'TURN 中继'
     default:
@@ -80,11 +81,14 @@ function labelForIce(kind: IcePathKind): string {
 }
 
 /** 候选组合的可读说明，帮助判断「同网却走 STUN」的原因 */
-function iceDetail(local: string, remote: string): string {
+function iceDetail(local: string, remote: string, hostOnly: boolean): string {
   const combo = `本端 ${local} ↔ 对端 ${remote}`
   if (local === 'host' && remote === 'host') return `局域网直连 · ${combo}`
   if (local === 'relay' || remote === 'relay') return `中继转发 · ${combo}`
   if (local === 'srflx' && remote === 'srflx') return `双向 STUN 映射 · ${combo}`
+  if (hostOnly && (local === 'prflx' || remote === 'prflx')) {
+    return `局域网直连（mDNS 解析出内网地址）· ${combo}`
+  }
   if (local === 'host' || remote === 'host') return `单端 NAT 映射 · ${combo}`
   return `NAT 打洞 · ${combo}`
 }
@@ -177,6 +181,9 @@ export class FiledropSession {
   private speedTimer: ReturnType<typeof setTimeout> | null = null
   private speedSendDone = false
   private speedRecvDone = false
+  /** 测速就绪握手：两端都 open 且互相确认后才开测，避免早开端的流打在晚开端身上丢失 */
+  private speedHelloSent = false
+  private speedPeerReady = false
   private handlers: SessionHandlers
 
   constructor(handlers: SessionHandlers) {
@@ -347,7 +354,7 @@ export class FiledropSession {
     if (!pair) {
       return {
         kind: 'unknown',
-        label: labelForIce('unknown'),
+        label: labelForIce('unknown', this.hostOnly),
         localType: '-',
         remoteType: '-',
         detail: '尚无可用候选对',
@@ -387,11 +394,11 @@ export class FiledropSession {
     )
       ? kind
       : 'unknown'
-    const detail = iceDetail(localType, remoteType)
+    const detail = iceDetail(localType, remoteType, this.hostOnly)
 
     return {
       kind: finalKind,
-      label: labelForIce(finalKind),
+      label: labelForIce(finalKind, this.hostOnly),
       localType,
       remoteType,
       detail,
@@ -418,8 +425,32 @@ export class FiledropSession {
     this.speedRecv = null
     this.speedSendDone = false
     this.speedRecvDone = false
+    this.speedHelloSent = false
+    this.speedPeerReady = false
     this.speed = { ...IDLE_SPEED }
     this.emitSpeed()
+  }
+
+  /** 本端 open 后广播 hello；收到对端 hello/ack 后标记对端就绪 */
+  private sendSpeedHello() {
+    if (this.speedHelloSent) return
+    this.speedHelloSent = true
+    this.dcSendJson({ type: 'speed-hello' })
+    this.maybeStartSpeed()
+  }
+
+  private onSpeedHello(ack: boolean) {
+    this.speedPeerReady = true
+    if (!ack) this.dcSendJson({ type: 'speed-hello', ack: true })
+    this.maybeStartSpeed()
+  }
+
+  /** 两端都就绪且通道已开才开测，从源头避免流打在尚未监听的对端身上 */
+  private maybeStartSpeed() {
+    if (this.speed.state !== 'idle') return
+    if (!this.speedHelloSent || !this.speedPeerReady) return
+    if (!this.channel || this.channel.readyState !== 'open') return
+    this.startSpeedTest()
   }
 
   /**
@@ -517,10 +548,13 @@ export class FiledropSession {
   }
 
   private beginSpeedRecv(id: string) {
-    // 对端可能先于本端 onopen 发来测速，这里补一次启动，避免漏掉下行样本
-    if (this.speed.state === 'idle') this.startSpeedTest()
+    // 收到对端测速流说明它已就绪；若握手包先丢了，这里补标就绪再补启动
+    this.speedPeerReady = true
+    if (this.speed.state === 'idle') this.maybeStartSpeed()
     if (this.speed.state !== 'testing') return
-    this.speedRecv = { peerId: id, received: 0, startedAt: performance.now() }
+    if (!this.speedRecv) {
+      this.speedRecv = { peerId: id, received: 0, startedAt: performance.now() }
+    }
   }
 
   private onSpeedChunk(buf: ArrayBuffer) {
@@ -648,7 +682,7 @@ export class FiledropSession {
       this.handlers.onStatus('可以传文件了', 'ok')
       this.handlers.onChannelOpen()
       this.sendList()
-      if (this.speed.state === 'idle') this.startSpeedTest()
+      this.sendSpeedHello()
       void this.detectIcePath().then((info) => {
         if (info) this.handlers.onIcePath?.(info)
       })
@@ -851,6 +885,10 @@ export class FiledropSession {
       return
     }
 
+    if (msg.type === 'speed-hello') {
+      this.onSpeedHello(msg.ack === true)
+      return
+    }
     if (msg.type === 'speed-start' && typeof msg.id === 'string') {
       this.beginSpeedRecv(msg.id)
       return
